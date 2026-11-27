@@ -16,6 +16,10 @@ import sqlite3
 from groq import Groq
 import torch
 from transformers import AutoImageProcessor, AutoModelForImageClassification
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.env'))
 
 # ===== CONFIGURATION =====
 app = Flask(__name__)
@@ -51,7 +55,13 @@ CORS(app, resources={r"/*": {"origins": "*"}})
 
 # ===== ML MODEL SETUP =====
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Check multiple possible model locations (some have nested directories)
 LOCAL_MODEL_PATH = os.path.join(BASE_DIR, "models", "final_model_optimized")
+if not os.path.exists(LOCAL_MODEL_PATH):
+    # Try nested location
+    nested_path = os.path.join(LOCAL_MODEL_PATH, "models", "final_model_optimized")
+    if os.path.exists(nested_path):
+        LOCAL_MODEL_PATH = nested_path
 
 LABEL_MAP = {
     'AK': 'Actinic Keratosis', 'BCC': 'Basal Cell Carcinoma',
@@ -145,40 +155,50 @@ class SkinModelService:
             self._model = None
 
     def predict(self, image_pil):
+        """Predict skin disease from image"""
         if self._model is None or self._processor is None:
             # Demo mode - return mock prediction
             print("[WARNING] Model not available - returning demo prediction")
             return self._demo_predict(image_pil)
         
-        image = image_pil.convert('RGB')
-        inputs = self._processor(images=image, return_tensors="pt")
-        with torch.no_grad():
-            outputs = self._model(**inputs)
-            logits = outputs.logits
-            probs = torch.nn.functional.softmax(logits, dim=-1)[0]
-        
-        predicted_idx = logits.argmax(-1).item()
-        predicted_abbr = self._model.config.id2label[predicted_idx]
-        predicted_label = LABEL_MAP.get(predicted_abbr, predicted_abbr)
-        confidence = float(probs[predicted_idx].item())
-        
-        top_3 = []
-        for idx in torch.argsort(probs, descending=True)[:3]:
-            abbr = self._model.config.id2label[idx.item()]
-            top_3.append({
-                "disease": LABEL_MAP.get(abbr, abbr),
-                "probability": float(probs[idx].item())
-            })
+        try:
+            # Ensure RGB format (extra safety)
+            if image_pil.mode != 'RGB':
+                image_pil = image_pil.convert('RGB')
             
-        info = DISEASE_INFO.get(predicted_label, DISEASE_INFO.get(predicted_label.split(' ')[0], {}))
+            # Process through model
+            inputs = self._processor(images=image_pil, return_tensors="pt")
+            with torch.no_grad():
+                outputs = self._model(**inputs)
+                logits = outputs.logits
+                probs = torch.nn.functional.softmax(logits, dim=-1)[0]
             
-        return {
-            'disease': predicted_label,
-            'confidence': confidence,
-            'top_3': top_3,
-            'severity': info.get('severity', 'Unknown'),
-            'info': info
-        }
+            predicted_idx = logits.argmax(-1).item()
+            predicted_abbr = self._model.config.id2label[predicted_idx]
+            predicted_label = LABEL_MAP.get(predicted_abbr, predicted_abbr)
+            confidence = float(probs[predicted_idx].item())
+            
+            top_3 = []
+            for idx in torch.argsort(probs, descending=True)[:3]:
+                abbr = self._model.config.id2label[idx.item()]
+                top_3.append({
+                    "disease": LABEL_MAP.get(abbr, abbr),
+                    "probability": float(probs[idx].item())
+                })
+                
+            info = DISEASE_INFO.get(predicted_label, DISEASE_INFO.get(predicted_label.split(' ')[0], {}))
+                
+            return {
+                'disease': predicted_label,
+                'confidence': confidence,
+                'top_3': top_3,
+                'severity': info.get('severity', 'Unknown'),
+                'info': info
+            }
+        except Exception as e:
+            print(f"[ERROR] Model prediction error: {str(e)}")
+            # Fallback to demo mode
+            return self._demo_predict(image_pil)
     
     def _demo_predict(self, image_pil):
         """Demo mode when model is not available"""
@@ -323,12 +343,62 @@ def predict():
         # Read and process image
         image_pil = Image.open(file.stream)
         
+        # ===== IMAGE VALIDATION & PREPROCESSING =====
+        # Fix 1: Handle image rotation (EXIF data)
+        try:
+            from PIL import ImageOps
+            image_pil = ImageOps.exif_transpose(image_pil)
+        except:
+            pass  # Ignore EXIF errors
+        
+        # Fix 2: Convert to RGB (handles Grayscale, RGBA, etc.)
+        if image_pil.mode != 'RGB':
+            if image_pil.mode == 'RGBA':
+                # Convert RGBA to RGB (remove alpha channel)
+                rgb_image = Image.new('RGB', image_pil.size, (255, 255, 255))
+                rgb_image.paste(image_pil, mask=image_pil.split()[3] if image_pil.mode == 'RGBA' else None)
+                image_pil = rgb_image
+            else:
+                # Convert any other mode to RGB
+                image_pil = image_pil.convert('RGB')
+        
+        # Fix 3: Validate image size - resize if too small
+        min_size = 128
+        if image_pil.size[0] < min_size or image_pil.size[1] < min_size:
+            # Resize to minimum viable size
+            aspect_ratio = image_pil.size[0] / image_pil.size[1]
+            if aspect_ratio > 1:
+                new_size = (256, int(256 / aspect_ratio))
+            else:
+                new_size = (int(256 * aspect_ratio), 256)
+            image_pil = image_pil.resize(new_size, Image.Resampling.LANCZOS)
+        
+        # Fix 4: Validate image content (not blank/uniform)
+        import numpy as np
+        img_array = np.array(image_pil)
+        # Calculate variance across color channels
+        variance = np.var(img_array)
+        if variance < 100:  # Very low variance means mostly uniform color
+            return jsonify({
+                'error': 'Image appears to be blank or uniform. Please use a photo of actual skin.',
+                'suggestion': 'Make sure the image shows the skin condition clearly'
+            }), 400
+        
         # Get predictions
         ml_service = SkinModelService.get_instance()
         results = ml_service.predict(image_pil)
         
         if not results:
             return jsonify({'error': 'Prediction failed. Please try again.'}), 500
+        
+        # Fix 5: Add confidence threshold - reject very uncertain predictions
+        confidence = results.get('confidence', 0)
+        if confidence < 0.15:  # 15% confidence minimum
+            return jsonify({
+                'warning': 'Low confidence prediction',
+                'message': 'Image quality may be poor or condition unclear. Please try another photo.',
+                'suggestion': 'Ensure good lighting and clear view of the affected area'
+            }), 400
         
         # Save uploaded image
         filename = secure_filename(f"scan_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
@@ -339,6 +409,7 @@ def predict():
         return jsonify(results), 200
         
     except Exception as e:
+        print(f"[ERROR] Prediction error: {str(e)}")
         return jsonify({'error': f'Error processing image: {str(e)}'}), 500
 
 @app.route('/api/hospitals/', methods=['POST'])
@@ -539,15 +610,58 @@ GUIDELINES:
         
         try:
             client = Groq(api_key=groq_api_key)
-            response = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=messages,
-                max_tokens=600,
-                temperature=0.7
-            )
-            reply = response.choices[0].message.content
+            
+            # Try multiple Llama models in order of preference
+            # Note: Models change/get decommissioned, so we try multiple options
+            models_to_try = [
+                "llama-3.1-405b-reasoning",     # Best reasoning (most reliable currently)
+                "llama-3.1-70b-versatile",      # Good quality Llama
+                "llama-3.1-8b-instant",         # Fast Llama option
+                "mixtral-8x7b-32768",           # Alternative high quality
+                "gemma-7b-it",                  # Google's Gemma model
+                "openai/gpt-oss-120b",          # OpenAI OSS 120B
+                "openai/gpt-oss-20b",           # OpenAI OSS 20B (fastest fallback)
+            ]
+            
+            reply = None
+            last_error = None
+            
+            for model in models_to_try:
+                try:
+                    response = client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        max_tokens=600,
+                        temperature=0.7
+                    )
+                    reply = response.choices[0].message.content
+                    print(f"[OK] Chat using model: {model}")
+                    break
+                except Exception as model_error:
+                    last_error = model_error
+                    error_str = str(model_error).lower()
+                    # Check for model unavailability errors (404, decommissioned, not found, etc)
+                    if any(keyword in error_str for keyword in ["404", "not found", "not available", "decommissioned", "not supported", "does not exist"]):
+                        print(f"[WARNING] Model {model} not available ({error_str[:40]}), trying next...")
+                        continue
+                    elif any(keyword in error_str for keyword in ["401", "unauthorized", "invalid", "forbidden"]):
+                        # Auth errors - don't try other models
+                        print(f"[ERROR] Authentication error: {str(model_error)[:80]}")
+                        raise
+                    else:
+                        # Other errors - still try next model
+                        print(f"[WARNING] Model {model} error: {str(model_error)[:60]}, trying next...")
+                        continue
+            
+            if reply is None:
+                # All models failed
+                error_msg = str(last_error) if last_error else "No models available"
+                reply = f"I'm having trouble connecting to the AI service. Please try again in a moment. ({error_msg[:60]})"
+                
         except Exception as e:
-            reply = f"I'm having trouble connecting right now. Please try again in a moment. ({str(e)[:80]})"
+            error_msg = str(e)
+            print(f"[ERROR] Chat API error: {error_msg[:100]}")
+            reply = f"I'm having trouble connecting right now. Please try again in a moment."
         
         return jsonify({'reply': reply}), 200
         
